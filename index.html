@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Gaspard Patate</title>
+<style>
+body{font:16px system-ui;max-width:640px;margin:0 auto;padding:16px;background:#18181b;color:#efeff1}
+input,textarea,button{font:inherit;width:100%;box-sizing:border-box;margin:4px 0 12px;padding:10px;border-radius:8px;border:1px solid #444;background:#26262c;color:#fff}
+button{background:#9147ff;border:0;cursor:pointer}
+.row{display:flex;gap:8px}
+#log{white-space:pre-wrap;background:#0e0e10;padding:12px;border-radius:8px;min-height:120px}
+</style>
+</head>
+<body>
+<h1>🥔 Gaspard Patate</h1>
+<p><b>N'affiche jamais cette page sur le live.</b></p>
+
+<label>Client ID Twitch<input id="cid" type="password"></label>
+<button id="login">1. Connecter le compte du personnage</button>
+<label>Nom de ta chaîne<input id="chan"></label>
+<label>Clé API Gemini<input id="key" type="password"></label>
+<label>Modèle<input id="model" value="gemini-flash-lite-latest"></label>
+<p>Questions spontanées (secondes entre deux)</p>
+<div class="row">
+<label>Mini<input id="min" type="number" min="10" value="60"></label>
+<label>Maxi<input id="max" type="number" min="10" value="180"></label>
+</div>
+<p>Quand tu dis « Gaspard » : réponse après (secondes)</p>
+<div class="row">
+<label>Mini<input id="rmin" type="number" min="1" value="10"></label>
+<label>Maxi<input id="rmax" type="number" min="1" value="15"></label>
+</div>
+<label>Caractère<textarea id="persona" rows="4">Tu es Gaspard Patate, spectateur blagueur et bienveillant d'un live Twitch. Tu écris UNE phrase courte en français, comme dans un chat : une vraie question au streamer, une blague ou une réaction. Ne répète pas tes messages précédents. Ne lis et ne recopie jamais une information personnelle visible à l'écran. Si on te demande si tu es un robot, dis oui.</textarea></label>
+
+<button id="start">2. Démarrer (choisir l'écran et le micro)</button>
+<button id="test">Tester une phrase (sans l'envoyer)</button>
+<button id="stop">Arrêter</button>
+<div id="log"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+const log = m => $('log').textContent = new Date().toLocaleTimeString('fr-FR') + '  ' + m + '\n' + $('log').textContent;
+const store = {
+  get(k){ try { return localStorage.getItem('gp_' + k) } catch { return null } },
+  set(k,v){ try { localStorage.setItem('gp_' + k, v) } catch {} }
+};
+['cid','chan','key','model','min','max','rmin','rmax','persona'].forEach(k => {
+  if (store.get(k)) $(k).value = store.get(k);
+  $(k).onchange = () => store.set(k, $(k).value);
+});
+
+// Connexion Twitch
+const here = location.origin + location.pathname;
+$('login').onclick = () => {
+  store.set('cid', $('cid').value.trim());
+  location.href = 'https://id.twitch.tv/oauth2/authorize?response_type=token&force_verify=true'
+    + '&client_id=' + encodeURIComponent($('cid').value.trim())
+    + '&redirect_uri=' + encodeURIComponent(here)
+    + '&scope=' + encodeURIComponent('chat:read chat:edit');
+};
+const token = new URLSearchParams(location.hash.slice(1)).get('access_token');
+if (token) { history.replaceState(null, '', here); log('Compte Twitch autorisé.'); }
+
+let ws, stream, video, rec, worker, running = false, joined = false;
+let heard = [], sent = [], answering = false, pending = {}, nextId = 0;
+
+// Attente via le Worker (moins ralentie en arrière-plan)
+function wait(ms){
+  return new Promise(done => { const id = ++nextId; pending[id] = done; worker.postMessage({id, ms}); });
+}
+
+function send(msg){
+  if (!running || !joined || !msg) return;
+  ws.send('PRIVMSG #' + $('chan').value.trim().toLowerCase().replace('#','') + ' :' + msg);
+  sent.push(msg); log('Envoyé : ' + msg);
+}
+
+// Tu l'appelles : la réponse part 10 à 15 s après ta phrase
+async function answer(question){
+  if (!running || answering) return;
+  answering = true;
+  const min = Math.max(1, +$('rmin').value || 10);
+  const max = Math.max(min, +$('rmax').value || 15);
+  const delay = wait((min + Math.random() * (max - min)) * 1000);
+  log('Il t\'a entendu : ' + question);
+  try {
+    const msg = await think(question);
+    await delay;
+    send(msg);
+  } catch (e) { log(e.message); }
+  answering = false;
+}
+
+async function connectChat(){
+  if (!token) throw new Error("Clique d'abord sur le bouton 1.");
+  const r = await fetch('https://id.twitch.tv/oauth2/validate', {headers:{Authorization:'OAuth ' + token}});
+  if (!r.ok) throw new Error('Connexion Twitch expirée, reclique sur le bouton 1.');
+  const {login} = await r.json();
+  const chan = $('chan').value.trim().toLowerCase().replace('#','');
+  ws = new WebSocket('wss://irc-ws.chat.twitch.tv:443');
+  ws.onopen = () => {
+    ws.send('PASS oauth:' + token);
+    ws.send('NICK ' + login);
+    ws.send('JOIN #' + chan);
+  };
+  ws.onmessage = e => {
+    for (const line of e.data.split('\r\n')) {
+      if (line.startsWith('PING')) ws.send(line.replace('PING','PONG'));
+      if (line.includes(' 366 ')) { joined = true; log(login + ' est dans le chat de ' + chan); }
+      if (line.includes(' NOTICE ')) log('Twitch : ' + line.split(' :').pop());
+    }
+  };
+  ws.onclose = () => {
+    joined = false;
+    if (running) { log('Chat coupé, reconnexion...'); setTimeout(() => running && connectChat().catch(e => log(e.message)), 5000); }
+  };
+}
+
+async function capture(){
+  stream = await navigator.mediaDevices.getDisplayMedia({video:{frameRate:2}, audio:false});
+  video = document.createElement('video');
+  video.srcObject = stream; video.muted = true;
+  await video.play();
+}
+
+function listen(){
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) return log('Micro non pris en charge : utilise Chrome.');
+  rec = new SR();
+  rec.lang = 'fr-FR'; rec.continuous = true;
+  rec.onresult = e => {
+    for (let i = e.resultIndex; i < e.results.length; i++)
+      if (e.results[i].isFinal) {
+        const said = e.results[i][0].transcript;
+        heard.push({t:Date.now(), s:said});
+        if (/gaspar/i.test(said)) answer(said);
+      }
+  };
+  rec.onerror = e => { if (e.error !== 'no-speech') log('Micro : ' + e.error); };
+  rec.onend = () => { if (running) setTimeout(() => { try { rec.start() } catch {} }, 1000); };
+  rec.start();
+}
+
+async function think(question){
+  const canvas = document.createElement('canvas');
+  canvas.width = 768;
+  canvas.height = Math.round(768 * video.videoHeight / video.videoWidth) || 432;
+  canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
+  heard = heard.filter(h => Date.now() - h.t < 120000);
+  const prompt = 'Le streamer vient de dire : "' + (heard.map(h => h.s).join(' ') || '(rien)') + '"\n'
+    + 'Tes derniers messages : ' + (sent.slice(-3).join(' | ') || '(aucun)') + '\n'
+    + (question ? 'Il s\'adresse à toi : "' + question + '". Réponds-lui.\n' : '')
+    + "Voici son écran. Écris uniquement ton prochain message.";
+  const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + $('model').value.trim() + ':generateContent', {
+    method:'POST',
+    headers:{'Content-Type':'application/json', 'x-goog-api-key':$('key').value.trim()},
+    body:JSON.stringify({
+      systemInstruction:{parts:[{text:$('persona').value}]},
+      contents:[{role:'user', parts:[{text:prompt}, {inlineData:{mimeType:'image/jpeg', data:canvas.toDataURL('image/jpeg',0.6).split(',')[1]}}]}]
+    })
+  });
+  const j = await r.json();
+  if (!r.ok) throw new Error('Gemini : ' + (j.error?.message || r.status));
+  const text = (j.candidates?.[0]?.content?.parts || []).filter(p => !p.thought).map(p => p.text || '').join('');
+  return text.replace(/\s+/g,' ').trim().replace(/^[/.]+/,'').slice(0,300);
+}
+
+async function spontaneous(){
+  while (running) {
+    const min = Math.max(10, +$('min').value || 60);
+    const max = Math.max(min, +$('max').value || 180);
+    await wait((min + Math.random() * (max - min)) * 1000);
+    if (!running) return;
+    try { send(await think()); } catch (e) { log(e.message); }
+  }
+}
+
+function stop(){
+  running = false; joined = false; answering = false; pending = {};
+  worker?.terminate(); rec?.abort(); ws?.close();
+  stream?.getTracks().forEach(t => t.stop());
+  log('Arrêté.');
+}
+
+$('start').onclick = async () => {
+  if (running) return;
+  try {
+    if (!$('chan').value.trim() || !$('key').value.trim()) throw new Error('Remplis le nom de chaîne et la clé Gemini.');
+    await capture();
+    running = true;
+    stream.getVideoTracks()[0].onended = stop;
+    await connectChat();
+    worker = new Worker(URL.createObjectURL(new Blob(['onmessage=e=>setTimeout(()=>postMessage(e.data.id),e.data.ms)'])));
+    worker.onmessage = e => { const done = pending[e.data]; delete pending[e.data]; done?.(); };
+    listen();
+    spontaneous();
+  } catch (e) { log(e.message); if (running) stop(); }
+};
+
+$('test').onclick = async () => {
+  try {
+    if (!running) await capture();
+    log('Test : ' + await think());
+    if (!running) stream.getTracks().forEach(t => t.stop());
+  } catch (e) { log(e.message); }
+};
+$('stop').onclick = stop;
+</script>
+</body>
+</html>
